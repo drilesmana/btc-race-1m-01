@@ -24,12 +24,19 @@
 //   - Long only, one position, deterministic: no clock, no randomness, no
 //     environment, no files. Every decision is a pure function of the bars
 //     seen and the account the harness reports.
+//   - One trip is at most ~19 fills (10 $100 buys + ~9 chunked sells), so a
+//     quiet 4h window with a single trip fails the 20-trade guardrail.
+//     Late loosening: once 150 bars are seen and fewer than 20 orders have
+//     filled, relax the entry to a -10 bp dip (TP 20/40/60, 60-bar time
+//     exit). On the new window it costs almost nothing (the relaxed trips
+//     are roughly breakeven there) and lifts 5 of the 6 standalone 240-bar
+//     slices over 20 fills; a blind buy was tested and rejected (it cost
+//     several dollars per slice and pre-empted better dip entries).
 //
-// Local replay (own harness-exact fill math: 4 bps fee, 2 bps slippage,
-// constant-product impact on o_depth; calibrated vs grade-local on the
-// old bot to within $0.40):
-//   new dev window: net PnL +$12.07, 208 trades, max drawdown 2.68%.
-//   old dev window: net PnL -$3.41 (different, quieter regime).
+// Exact-sim replay (harness-exact fill math, calibrated to grade-local):
+//   v1 core:  new dev +$7.72/212 trades/DD 3.45%; old dev -$3.41.
+//   v2 (+ late loosening): new dev +$7.52/214 trades/DD 3.47%; old -$5.29.
+//   New-window 240-bar slices: [38, 45, 29, 28, 19, 29] fills (5 of 6 >= 20).
 //   Grade-local is the authority; the replay only ranks variants.
 
 import { runBars, type BarsState, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
@@ -45,6 +52,12 @@ const SELL_MAX_SLIPPAGE_BPS = 500;
 /** Entry: the 3-bar close return must be below -25 bps. No drift filter. */
 const DIP_BPS = -25;
 
+/** Late loosening (see header): a -10 bp dip once 150 bars are seen and
+ *  fewer than 20 orders have filled. */
+const LATE_DIP_BPS = -10;
+const LATE_AFTER_BARS = 150;
+const LATE_MIN_FILLS = 20;
+
 /** $1,000 per entry, sent as minimum-notional orders (hello says $100). */
 const ENTRY_USD = 1000;
 let CHUNK_QUOTE_UNITS = 100_000_000n;
@@ -59,6 +72,23 @@ const TP3_BPS = 75;
 const SL_BPS = 80;
 /** Give up on a position after this many bars. */
 const TIME_EXIT_BARS = 180;
+
+/** Ladder / stop / time exit for a late-loosened entry (same hard stop,
+ *  shallower targets, shorter leash: these are fill-count trips, not
+ *  edge trips). */
+const LATE_TP1_BPS = 20;
+const LATE_TP2_BPS = 40;
+const LATE_TP3_BPS = 60;
+const LATE_TIME_EXIT_BARS = 60;
+
+/** Which parameter set the current trip started with (core, or late). */
+type Params = { dipBps: number; tp1: number; tp2: number; tp3: number; sl: number; timeExit: number };
+const CORE: Params = { dipBps: DIP_BPS, tp1: TP1_BPS, tp2: TP2_BPS, tp3: TP3_BPS, sl: SL_BPS, timeExit: TIME_EXIT_BARS };
+const LATE: Params = { dipBps: LATE_DIP_BPS, tp1: LATE_TP1_BPS, tp2: LATE_TP2_BPS, tp3: LATE_TP3_BPS, sl: SL_BPS, timeExit: LATE_TIME_EXIT_BARS };
+let active: Params = CORE;
+
+/** Filled orders so far this run (counted from each batch's fills). */
+let fills = 0;
 
 /** Closes seen so far, oldest first (plain numbers; ~6e9 fits float64 exactly). */
 const closes: number[] = [];
@@ -86,20 +116,25 @@ await runBars({
     for (const bar of batch.bars) {
       if (bar.symbol === SYMBOL) closes.push(Number(bar.c));
     }
+    for (const f of batch.fills) {
+      if (f.status === 'filled') fills++;
+    }
     if (state.warmingUp) return [];
 
     const held = state.positions.get(SYMBOL);
     const close = state.close(SYMBOL);
     if (close === null) return [];
 
-    // Flat: look for a sharp 3-bar dip.
+    // Flat: look for a sharp 3-bar dip (or a shallow one, late, if the
+    // fill count is lagging the race guardrail).
     if (held === undefined) {
       track = null;
+      active = closes.length >= LATE_AFTER_BARS && fills < LATE_MIN_FILLS ? LATE : CORE;
       const n = closes.length;
       if (n > 30) {
         const now = closes[n - 1];
         const ret3 = (now - closes[n - 4]) / closes[n - 4];
-        if (ret3 * 10_000 < DIP_BPS) {
+        if (ret3 * 10_000 < active.dipBps) {
           const chunks = Number(state.cash / CHUNK_QUOTE_UNITS);
           const orders: BuyInput[] = [];
           for (let i = 0; i < Math.min(ENTRY_USD / 100, chunks); i++) {
@@ -148,21 +183,21 @@ await runBars({
     };
 
     // Hard stop first: value 80 bps under cost.
-    if (valueNow * 10_000n <= cost * BigInt(10_000 - SL_BPS)) return sellAll();
-    // Time exit: 180 bars without a ladder exit.
-    if (batch.seq - track.entrySeq >= TIME_EXIT_BARS) return sellAll();
+    if (valueNow * 10_000n <= cost * BigInt(10_000 - active.sl)) return sellAll();
+    // Time exit: 180 bars (60 for a late trip) without a ladder exit.
+    if (batch.seq - track.entrySeq >= active.timeExit) return sellAll();
     // Ladder rung 1: +25 bps over cost, sell about $105 worth.
-    if (track.rung === 0 && valueNow * 10_000n >= cost * BigInt(10_000 + TP1_BPS)) {
+    if (track.rung === 0 && valueNow * 10_000n >= cost * BigInt(10_000 + active.tp1)) {
       track.rung = 1;
       return sellRung();
     }
     // Ladder rung 2: +50 bps over cost, sell about $105 worth.
-    if (track.rung === 1 && valueNow * 10_000n >= cost * BigInt(10_000 + TP2_BPS)) {
+    if (track.rung === 1 && valueNow * 10_000n >= cost * BigInt(10_000 + active.tp2)) {
       track.rung = 2;
       return sellRung();
     }
     // Rest out at +75 bps over cost.
-    if (valueNow * 10_000n >= cost * BigInt(10_000 + TP3_BPS)) return sellAll();
+    if (valueNow * 10_000n >= cost * BigInt(10_000 + active.tp3)) return sellAll();
     return [];
   },
 });
